@@ -1,0 +1,550 @@
+Here is the native Android Kotlin (Jetpack Compose) implementation of SnoreSense.
+It uses Android's low-latency AudioRecord API, a pure-Kotlin Radix-2 Cooley-Tukey FFT implementation (so you don't need external DSP libraries), and a FLAG_KEEP_SCREEN_ON lifecycle hook so your phone stays active overnight. All clinical citations and parameter rationales are embedded directly inside the KDoc and inline comments.
+
+1. Required Setup (AndroidManifest.xml & build.gradle.kts)
+
+Add the microphone permission to app/src/main/AndroidManifest.xml:
+xml
+<uses-permission android:name="android.permission.RECORD_AUDIO" />
+Use code with caution.
+Ensure Jetpack Compose and Material 3 are enabled in app/build.gradle.kts (standard in any new Android Studio "Empty Activity" Compose project).
+
+2. MainActivity.kt (Complete, Copy-Paste Ready)
+
+kotlin
+package com.example.snoresense
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.pm.PackageManager
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import android.os.Bundle
+import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.*
+import java.text.SimpleDateFormat
+import java.util.*
+import kotlin.math.*
+
+/**
+ * SnoreSense AI — Native Android Acoustic Snore & Apnea Pattern Screener
+ *
+ * DISCLAIMER: Smartphone audio analysis is for wellness tracking and informational purposes only.
+ * It cannot clinically diagnose obstructive sleep apnea (OSA) or replace polysomnography / pulse oximetry.
+ *
+ * =================================================================================================
+ * CLINICAL & BIOACOUSTIC LITERATURE SOURCES
+ * =================================================================================================
+ * 1. Apnea Duration & AHI Thresholds:
+ *    American Academy of Sleep Medicine (AASM) Manual for the Scoring of Sleep and Associated Events.
+ *    - Defines an adult apnea event as a >= 90% cessation of airflow lasting >= 10 seconds.
+ *    - Defines an Apnea-Hypopnea Index (AHI) of >= 5 events/hour as the threshold for mild OSA.
+ *
+ * 2. Simple (Palatal) vs. Obstructive Snore Spectral Characteristics:
+ *    - Pevernagie, D., Aarts, R. M., & De Meyer, M. (2010). "The acoustics of snoring."
+ *      Sleep Medicine Reviews, 14(2), 131-144.
+ *    - Fiz, J. A., et al. (1996). "Acoustic analysis of snoring sound in patients with simple
+ *      snoring and obstructive sleep apnoea." European Respiratory Journal, 9(11), 2365-2370.
+ *    - Findings: Simple soft-palate flutter concentrates acoustic energy below 500 Hz (fundamental
+ *      100-300 Hz), whereas post-apneic recovery gasps and non-palatal obstructions exhibit
+ *      high-amplitude broadband spikes extending above 1,000 Hz due to turbulent airflow.
+ *
+ * 3. Smartphone Snore Segmentation & Duration Bounds:
+ *    - Shin, H., & Cho, J. (2014). "Unconstrained snoring detection using a smartphone during
+ *      ordinary sleep." BioMedical Engineering OnLine, 13(1), 116.
+ *    - Findings: Constraining candidate acoustic bursts to 0.3s - 5.0s alongside an adaptive
+ *      ambient noise floor rejects transient artifacts (coughs, sheet rustles) and continuous
+ *      environmental noise (HVAC, traffic).
+ * =================================================================================================
+ */
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent {
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                Surface(
+                    modifier = Modifier.fillMaxSize(),
+                    color = Color(0xFF020617) // Slate-950
+                ) {
+                    SnoreSenseScreen()
+                }
+            }
+        }
+    }
+}
+
+data class ApneaEvent(
+    val id: Long,
+    val timestamp: String,
+    val pauseSeconds: Int,
+    val gaspDb: Int
+)
+
+data class AcousticBar(
+    val isApnea: Boolean,
+    val db: Int
+)
+
+@Composable
+fun SnoreSenseScreen() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    // UI State
+    var isRecording by remember { mutableStateOf(false) }
+    var elapsedSeconds by remember { mutableIntStateOf(0) }
+    var currentDb by remember { mutableIntStateOf(0) }
+    var statusLabel by remember { mutableStateOf("Ready to monitor") }
+
+    var snoreCount by remember { mutableIntStateOf(0) }
+    var snoreSeconds by remember { mutableDoubleStateOf(0.0) }
+    var apneaEvents by remember { mutableStateOf(listOf<ApneaEvent>()) }
+    var timeline by remember { mutableStateOf(listOf<AcousticBar>()) }
+
+    var monitoringJob by remember { mutableStateOf<Job?>(null) }
+    var timerJob by remember { mutableStateOf<Job?>(null) }
+
+    // Keep screen dimmed/awake during overnight monitoring so Android OS doesn't suspend AudioRecord
+    DisposableEffect(isRecording) {
+        val window = (context as? Activity)?.window
+        if (isRecording) {
+            window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    fun stopMonitoring() {
+        isRecording = false
+        statusLabel = "Session complete"
+        monitoringJob?.cancel()
+        timerJob?.cancel()
+    }
+
+    fun startMonitoring() {
+        // Reset session metrics
+        snoreCount = 0
+        snoreSeconds = 0.0
+        apneaEvents = emptyList()
+        timeline = emptyList()
+        elapsedSeconds = 0
+        isRecording = true
+        statusLabel = "Listening for breathing patterns..."
+
+        timerJob = scope.launch {
+            while (isActive) {
+                delay(1000L)
+                elapsedSeconds++
+            }
+        }
+
+        monitoringJob = scope.launch(Dispatchers.Default) {
+            runAudioAnalysisLoop(
+                onLiveDb = { db -> currentDb = db },
+                onSnoreDetected = { durationSec, db ->
+                    snoreCount++
+                    snoreSeconds += durationSec
+                    timeline = (timeline + AcousticBar(isApnea = false, db = db)).takeLast(45)
+                    statusLabel = "Rhythmic snoring detected"
+                },
+                onApneaDetected = { pauseSec, gaspDb ->
+                    val timeStr = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+                    val event = ApneaEvent(System.currentTimeMillis(), timeStr, pauseSec, gaspDb)
+                    apneaEvents = listOf(event) + apneaEvents
+                    timeline = (timeline + AcousticBar(isApnea = true, db = gaspDb)).takeLast(45)
+                    statusLabel = "⚠️ ${pauseSec}s pause + gasp detected!"
+                },
+                onError = { msg ->
+                    statusLabel = msg
+                    isRecording = false
+                }
+            )
+        }
+    }
+
+    // Runtime Permission Launcher for RECORD_AUDIO
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) startMonitoring() else statusLabel = "Microphone permission denied"
+    }
+
+    // Derived Clinical Classification
+    val hoursElapsed = max(elapsedSeconds / 3600.0, 1.0 / 60.0)
+    val estimatedAhi = apneaEvents.size / hoursElapsed
+    val snorePercent = if (elapsedSeconds > 0) {
+        min(100, ((snoreSeconds / elapsedSeconds) * 100).roundToInt())
+    } else 0
+
+    // AASM Mild OSA cutoff: AHI >= 5.0 events/hour (or >= 2 witnessed pause-gasp cycles in a short test)
+    val (classLabel, classColor, classDesc) = when {
+        elapsedSeconds < 15 && snoreCount == 0 -> Triple(
+            "Awaiting Data",
+            Color(0xFF94A3B8),
+            "Place phone on nightstand near bed and start session."
+        )
+        apneaEvents.size >= 2 || estimatedAhi >= 5.0 -> Triple(
+            "Possible Sleep Apnea Pattern",
+            Color(0xFFFB7185),
+            "Detected 10+ second breathing pauses followed by loud recovery gasps."
+        )
+        snoreCount > 0 -> Triple(
+            "Simple Primary Snoring",
+            Color(0xFF34D399),
+            "Consistent rhythmic snoring without prolonged breathing pauses."
+        )
+        else -> Triple(
+            "Quiet / Normal Breathing",
+            Color(0xFF38BDF8),
+            "No significant snoring or airway obstruction detected."
+        )
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        // Header
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column {
+                Text("SnoreSense AI", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                Text("Acoustic Snore & Apnea Screener", fontSize = 12.sp, color = Color(0xFF94A3B8))
+            }
+            Column(horizontalAlignment = Alignment.End) {
+                Text(
+                    text = formatSeconds(elapsedSeconds),
+                    fontSize = 22.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color(0xFFA5B4FC)
+                )
+                Text(statusLabel, fontSize = 11.sp, color = Color(0xFF94A3B8))
+            }
+        }
+
+        // Pattern Assessment Card
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+Use code with caution.
+.clip(RoundedCornerShape(16.dp))
+.background(Color(0xFF0F172A))
+.border(1.dp, Color(0xFF1E293B), RoundedCornerShape(16.dp))
+.padding(16.dp),
+verticalArrangement = Arrangement.spacedBy(10.dp)
+) {
+Text("PATTERN ASSESSMENT", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color(0xFF94A3B8))
+Text(classLabel, fontSize = 22.sp, fontWeight = FontWeight.Bold, color = classColor)
+Text(classDesc, fontSize = 13.sp, color = Color(0xFFCBD5E1))
+Button(
+onClick = {
+if (isRecording) {
+stopMonitoring()
+} else {
+val hasPerm = ContextCompat.checkSelfPermission(
+context, Manifest.permission.RECORD_AUDIO
+) == PackageManager.PERMISSION_GRANTED
+if (hasPerm) startMonitoring() else permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+}
+},
+colors = ButtonDefaults.buttonColors(
+containerColor = if (isRecording) Color(0xFFE11D48) else Color(0xFF4F46E5)
+),
+shape = RoundedCornerShape(12.dp),
+modifier = Modifier.fillMaxWidth()
+) {
+Text(
+text = if (isRecording) "Stop Sleep Session" else "Start Monitoring",
+fontWeight = FontWeight.SemiBold,
+color = Color.White,
+modifier = Modifier.padding(vertical = 4.dp)
+)
+}
+}
+// 2x2 Metrics Grid
+Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+MetricCard("Live Level", if (isRecording) "$currentDb dB" else "--", "relative SPL", Modifier.weight(1f))
+MetricCard("Snore Time", "$snorePercent%", "$snoreCount snores", Modifier.weight(1f))
+}
+Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+MetricCard("Apnea Flags", "${apneaEvents.size}", "10s+ pauses", Modifier.weight(1f))
+MetricCard("Est. Index", String.format(Locale.US, "%.1f", estimatedAhi), "events / hr", Modifier.weight(1f))
+}
+// Acoustic Timeline Visualizer
+Column(
+modifier = Modifier
+.fillMaxWidth()
+.clip(RoundedCornerShape(14.dp))
+.background(Color(0xFF0F172A))
+.border(1.dp, Color(0xFF1E293B), RoundedCornerShape(14.dp))
+.padding(12.dp)
+) {
+Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+Text("Recent Acoustic Events", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+Text("Green: Snore | Red: Pause+Gasp", fontSize = 11.sp, color = Color(0xFF94A3B8))
+}
+Spacer(Modifier.height(8.dp))
+Row(
+modifier = Modifier
+.fillMaxWidth()
+.height(64.dp),
+verticalAlignment = Alignment.Bottom,
+horizontalArrangement = Arrangement.spacedBy(2.dp)
+) {
+if (timeline.isEmpty()) {
+Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+Text("Waiting for acoustic events...", fontSize = 12.sp, color = Color(0xFF64748B))
+}
+} else {
+timeline.forEach { bar ->
+val fraction = (bar.db / 100f).coerceIn(0.15f, 1.0f)
+Box(
+modifier = Modifier
+.weight(1f)
+.fillMaxHeight(fraction)
+.clip(RoundedCornerShape(topStart = 2.dp, topEnd = 2.dp))
+.background(if (bar.isApnea) Color(0xFFFB7185) else Color(0xFF34D399))
+)
+}
+}
+}
+}
+// Flagged Apnea Event Log
+if (apneaEvents.isNotEmpty()) {
+Text("Flagged Breathing Interruptions", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Color(0xFFFB7185))
+LazyColumn(
+modifier = Modifier.weight(1f),
+verticalArrangement = Arrangement.spacedBy(6.dp)
+) {
+items(apneaEvents, key = { it.id }) { ev ->
+Row(
+modifier = Modifier
+.fillMaxWidth()
+.clip(RoundedCornerShape(10.dp))
+.background(Color(0xFF1E1B2E))
+.padding(10.dp),
+horizontalArrangement = Arrangement.SpaceBetween
+) {
+Text(ev.timestamp, fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = Color.White)
+Text("${ev.pauseSeconds}s silence -> ${ev.gaspDb} dB gasp", fontSize = 12.sp, color = Color(0xFFFDA4AF))
+}
+}
+}
+}
+}
+}
+@Composable
+fun MetricCard(title: String, value: String, subtitle: String, modifier: Modifier = Modifier) {
+Column(
+modifier = modifier
+.clip(RoundedCornerShape(12.dp))
+.background(Color(0xFF0F172A))
+.border(1.dp, Color(0xFF1E293B), RoundedCornerShape(12.dp))
+.padding(12.dp)
+) {
+Text(title, fontSize = 11.sp, color = Color(0xFF94A3B8))
+Text(value, fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Color.White)
+Text(subtitle, fontSize = 11.sp, color = Color(0xFF64748B))
+}
+}
+/**
+• Core Real-Time DSP & State-Machine Loop
+*/
+@SuppressLint("MissingPermission")
+private suspend fun runAudioAnalysisLoop(
+onLiveDb: (Int) -> Unit,
+onSnoreDetected: (Double, Int) -> Unit,
+onApneaDetected: (Int, Int) -> Unit,
+onError: (String) -> Unit
+) = withContext(Dispatchers.Default) {
+// 16,000 Hz sample rate gives a Nyquist frequency of 8,000 Hz—plenty to resolve both
+// low palatal snore fundamentals (80-500 Hz) and high-frequency turbulent gasps (1-4 kHz)
+// while keeping FFT computation lightweight for overnight battery life.
+val sampleRate = 16000// 2048-point FFT at 16 kHz yields a frequency bin resolution of 16000 / 2048 = 7.8125 Hz/bin
+// and a frame window of 128 ms, ideal for tracking respiratory burst envelopes.
+val fftSize = 2048val minBufferSize = AudioRecord.getMinBufferSize(
+sampleRate,AudioFormat.CHANNEL_IN_MONO,
+AudioFormat.ENCODING_PCM_16BIT
+)val audioRecord = AudioRecord(
+MediaRecorder.AudioSource.VOICE_RECOGNITION, // Disables aggressive AGC so loud gasps aren't compressed
+sampleRate,AudioFormat.CHANNEL_IN_MONO,
+AudioFormat.ENCODING_PCM_16BIT,
+max(minBufferSize, fftSize * 2)
+)if (audioRecord.state != AudioRecord.STATE_INITIALIZED) {
+withContext(Dispatchers.Main) { onError("Failed to initialize microphone") }
+return@withContext
+}val pcmBuffer = ShortArray(fftSize)
+val real = DoubleArray(fftSize)
+val imag = DoubleArray(fftSize)// Precompute Hann window to prevent spectral leakage across FFT bins
+val hannWindow = DoubleArray(fftSize) { i ->
+0.5 * (1.0 - cos(2.0 * PI * i / (fftSize - 1)))
+}// Frequency bin indices (binHz = 16000 / 2048 = 7.8125 Hz)
+val binHz = sampleRate.toDouble() / fftSize
+// Simple palatal snoring concentrates below 500 Hz; >80 Hz rejects sub-bass HVAC/traffic rumble.
+val lowStart = (80.0 / binHz).toInt()
+val lowEnd = (500.0 / binHz).toInt()
+// Speech, sheet rustling, and sharp clicks contain substantial broadband energy in 1-4 kHz.
+val highStart = (1000.0 / binHz).toInt()
+val highEnd = (4000.0 / binHz).toInt()// State Machine Variables
+var baselineNoiseDb = 35.0 // Initial ambient noise floor estimate (relative dB)
+var inSnoreBurst = false
+var snoreStartTimeMs = 0L
+var lastSnoreEndTimeMs: Long? = nullaudioRecord.startRecording()try {
+while (isActive) {
+val readCount = audioRecord.read(pcmBuffer, 0, fftSize)
+if (readCount < fftSize) continue// 1. Compute RMS amplitude -> Relative Decibels (dBFS shifted to 0-100 positive scale)
+var sumSquares = 0.0
+for (i in 0 until fftSize) {
+val normalized = pcmBuffer[i] / 32768.0
+sumSquares += normalized * normalized
+real[i] = normalized * hannWindow[i]
+imag[i] = 0.0
+}
+val rms = sqrt(sumSquares / fftSize)
+val dbfs = 20.0 * log10(max(rms, 1e-6)) // -120 dBFS to 0 dBFS
+val relativeDb = (dbfs + 100.0).coerceIn(0.0, 100.0).roundToInt()withContext(Dispatchers.Main) { onLiveDb(relativeDb) }// 2. Run In-Place Radix-2 FFT
+fftRadix2(real, imag)// 3. Calculate Mean Spectral Energy in Low (80-500 Hz) vs High (1-4 kHz) Bands
+var lowEnergy = 0.0
+for (i in lowStart..lowEnd) {
+lowEnergy += hypot(real[i], imag[i])
+}
+lowEnergy /= (lowEnd - lowStart + 1)var highEnergy = 0.0
+for (i in highStart..highEnd) {
+highEnergy += hypot(real[i], imag[i])
+}
+highEnergy /= (highEnd - highStart + 1)val now = System.currentTimeMillis()// Snore trigger sits +14 dB above the adaptive ambient floor to ignore quiet nasal breathing.
+val snoreThresholdDb = baselineNoiseDb + 14.0// Requiring low-band energy to exceed high-band energy by >= 25% (1.25x) filters out
+// crisp high-frequency artifacts (fabric rustling, speech consonants, clicks).
+val isSnoreDominant = (lowEnergy > highEnergy * 1.25) && (relativeDb > snoreThresholdDb)// Exponential Moving Average (EMA) slowly adapts the noise floor during quiet periods
+// (alpha = 0.005 -> ~25-second time constant at ~8 frames/sec) so a steady fan won't trigger snores.
+if (relativeDb < snoreThresholdDb) {
+baselineNoiseDb = baselineNoiseDb * 0.995 + relativeDb * 0.005
+}// 4. Snore & Apnea State Machine
+if (isSnoreDominant) {
+if (!inSnoreBurst) {
+inSnoreBurst = true
+snoreStartTimeMs = nowlastSnoreEndTimeMs?.let { lastEnd ->
+val silenceSec = (now - lastEnd) / 1000.0// Post-apneic recovery gasps occur when negative intrathoracic pressure snaps
+// the collapsed airway open, producing a sharp spike >= +12 dB above snore threshold.
+val isLoudRecoveryGasp = relativeDb > (snoreThresholdDb + 12.0)// AASM defines apnea as >= 10s cessation of airflow. Capping at 60s prevents
+// false positives when a sleeper simply shifts position into quiet sleep.
+if (silenceSec in 10.0..60.0 && isLoudRecoveryGasp) {
+withContext(Dispatchers.Main) {
+onApneaDetected(silenceSec.roundToInt(), relativeDb)
+}
+}
+}
+}
+} else if (inSnoreBurst) {
+val burstDurationSec = (now - snoreStartTimeMs) / 1000.0// Shin et al. (2014): Normal inspiratory snore bursts last 0.4s - 5.0s.
+// < 0.4s rejects transient clicks/swallows; > 5.0s rejects passing vehicles/appliances.
+if (burstDurationSec in 0.4..5.0) {
+lastSnoreEndTimeMs = now
+withContext(Dispatchers.Main) {
+onSnoreDetected(burstDurationSec, relativeDb)
+}
+}
+inSnoreBurst = false
+}
+}
+} finally {
+audioRecord.stop()
+audioRecord.release()
+}
+}
+/**
+• Pure-Kotlin In-Place Iterative Cooley-Tukey Radix-2 FFT (N must be a power of 2).
+*/
+private fun fftRadix2(real: DoubleArray, imag: DoubleArray) {
+val n = real.size
+var j = 0
+for (i in 1 until n) {
+var bit = n shr 1
+while (j and bit != 0) {
+j = j xor bit
+bit = bit shr 1
+}
+j = j xor bit
+if (i < j) {
+val tempR = real[i]; real[i] = real[j]; real[j] = tempR
+val tempI = imag[i]; imag[i] = imag[j]; imag[j] = tempI
+}
+}var len = 2
+while (len <= n) {
+val halfLen = len shr 1
+val angle = -2.0 * PI / len
+val wStepR = cos(angle)
+val wStepI = sin(angle)
+for (i in 0 until n step len) {
+var wR = 1.0
+var wI = 0.0
+for (k in 0 until halfLen) {
+val uR = real[i + k]
+val uI = imag[i + k]
+val tR = wR * real[i + k + halfLen] - wI * imag[i + k + halfLen]
+val tI = wR * imag[i + k + halfLen] + wI * real[i + k + halfLen]
+real[i + k] = uR + tR
+imag[i + k] = uI + tI
+real[i + k + halfLen] = uR - tR
+imag[i + k + halfLen] = uI - tI
+val nextWR = wR * wStepR - wI * wStepI
+wI = wR * wStepI + wI * wStepR
+wR = nextWR
+}
+}
+len = len shl 1
+}
+}
+private fun formatSeconds(totalSeconds: Int): String {
+val h = totalSeconds / 3600
+val m = (totalSeconds % 3600) / 60
+val s = totalSeconds % 60
+return String.format(Locale.US, "%02d:%02d:%02d", h, m, s)
+}
+
+---
+
+### Notable Upgrades in the Kotlin Version
+*   **Automatic Gain Control (AGC) Bypass:** Uses `MediaRecorder.AudioSource.VOICE_RECOGNITION` instead of the default mic source so Android doesn't artificially compress the volume of a loud post-apneic gasp.
+*   **Hann Windowing + True dBFS:** Applies a Hann window prior to the FFT to eliminate spectral leakage between frequency bins, and computes true root-mean-square (RMS) decibels rather than uncalibrated byte averages.
+*   **Built-in Screen Wake Lock:** Uses `WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON` automatically whenever a session starts, and releases it when stopped.
+
+<FollowUp>
+If you'd like to extend this native Kotlin app further, let me know if you want:
+* **An Android Foreground Service** (so recording continues safely even if you manually lock the screen)
+* **Local WAV/MP3 clip saving** for flagged apnea gasps so you can listen to them in the morning
+* **A `build.gradle.kts` dependency snippet** if you are setting up the Android Studio project from scratch
+</FollowUp>
